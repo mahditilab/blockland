@@ -29,7 +29,8 @@
 <div id="menu" class="overlay">
   <h1>⛏ Blockland</h1>
   <input id="name" placeholder="Your name" maxlength="16">
-  <button id="host">Create world</button>
+  <button id="continue" class="hidden">Continue saved world</button>
+  <button id="host">New world</button>
   <div class="row"><input id="code" placeholder="Room code" size="8"><button id="join">Join friend</button></div>
   <p id="status"></p>
   <p class="help">WASD move · Space jump · Mouse look · Left click break · Right click place · 1–8 or wheel pick block · Esc pause</p>
@@ -235,7 +236,7 @@ function send(msg) { for (const c of conns) if (c.open) c.send(msg); }
 
 function onMessage(msg, from) {
   if (isHost) for (const c of conns) if (c !== from && c.open) c.send(msg); // host relays to everyone else
-  if (msg.t === 'init') { seed = msg.seed; generate(seed); for (const [i, b] of msg.edits) world[i] = b, edits.set(i, b); buildAll(); status(''); start(); }
+  if (msg.t === 'init') { seed = msg.seed; generate(seed); applyEdits(msg.edits); buildAll(); status(''); start(); }
   if (msg.t === 'set') setBlock(msg.x, msg.y, msg.z, msg.b, true);
   if (msg.t === 'pos') {
     let o = others[msg.id];
@@ -274,9 +275,31 @@ function wire(c) {
 function status(s) { $('status').textContent = s; $('invite').textContent = s; }
 const myName = () => ($('name').value.trim() || 'Player').slice(0, 16);
 
+// ---------- saving (in this browser; joiners keep a copy too, so either of you can host it next time) ----------
+const SAVE_KEY = 'blockland-save';
+function applyEdits(list) { for (const [i, b] of list) world[i] = b, edits.set(i, b); }
+function loadSave() { try { return JSON.parse(localStorage.getItem(SAVE_KEY)); } catch { return null; } }
+function save() {
+  if (!running) return;
+  try { localStorage.setItem(SAVE_KEY, JSON.stringify({seed, edits: [...edits], pos: me.pos.toArray()})); }
+  catch { status('Could not save the world (browser storage is full or blocked).'); }
+}
+setInterval(save, 5000);
+addEventListener('pagehide', save);
+if (loadSave()) $('continue').classList.remove('hidden');
+
+$('continue').onclick = () => host(loadSave());
 $('host').onclick = () => {
+  if (loadSave() && !confirm('Start a new world? Your saved world will be replaced.')) return;
+  host(null);
+};
+
+function host(saved) {
   me.name = myName(); isHost = true;
-  seed = Math.floor(Math.random() * 1e9); generate(seed); buildAll(); start();
+  seed = saved ? saved.seed : Math.floor(Math.random() * 1e9); generate(seed);
+  if (saved) applyEdits(saved.edits);
+  buildAll(); start();
+  if (saved?.pos) me.pos.fromArray(saved.pos);
   const code = Math.random().toString(36).slice(2, 7);
   peer = new Peer(PREFIX + code);
   peer.on('open', () => {
