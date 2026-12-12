@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Blockland</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#8ec9f0;font-family:system-ui,sans-serif}
+  canvas{display:block}
+  .overlay{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#0009;color:#fff;text-align:center}
+  .overlay h1{font-size:48px;margin:0;letter-spacing:2px}
+  input,button{font-size:18px;padding:8px 14px;border-radius:6px;border:0}
+  button{background:#4caf50;color:#fff;cursor:pointer}
+  button:hover{filter:brightness(1.1)}
+  .row{display:flex;gap:8px}
+  .help{opacity:.8;font-size:14px;max-width:520px}
+  #hud{position:fixed;top:8px;left:8px;color:#fff;text-shadow:0 1px 2px #000;font-size:14px;line-height:1.5}
+  #cross{position:fixed;left:50%;top:50%;width:18px;height:18px;margin:-9px;pointer-events:none}
+  #cross:before,#cross:after{content:"";position:absolute;background:#fff;mix-blend-mode:difference}
+  #cross:before{left:8px;width:2px;height:18px}
+  #cross:after{top:8px;height:2px;width:18px}
+  #bar{position:fixed;bottom:12px;left:50%;transform:translateX(-50%);display:flex;gap:4px}
+  #bar div{width:40px;height:40px;border:3px solid #0007;color:#fff;font-size:11px;text-shadow:0 1px 1px #000;box-sizing:border-box;padding:2px}
+  #bar div.sel{border-color:#fff;transform:translateY(-4px)}
+  .hidden{display:none!important}
+</style>
+</head>
+<body>
+<div id="menu" class="overlay">
+  <h1>⛏ Blockland</h1>
+  <input id="name" placeholder="Your name" maxlength="16">
+  <button id="host">Create world</button>
+  <div class="row"><input id="code" placeholder="Room code" size="8"><button id="join">Join friend</button></div>
+  <p id="status"></p>
+  <p class="help">WASD move · Space jump · Mouse look · Left click break · Right click place · 1–8 or wheel pick block · Esc pause</p>
+</div>
+<div id="pause" class="overlay hidden">
+  <h1>Paused</h1>
+  <p>Click anywhere to play</p>
+  <p id="invite"></p>
+</div>
+<div id="hud"></div>
+<div id="cross"></div>
+<div id="bar"></div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- world ----------
+const W = 96, H = 48, D = 96, CS = 16;
+const BLOCKS = [null,
+  {n:'grass', c:0x5fa83b}, {n:'dirt', c:0x8b5a2b}, {n:'stone', c:0x8a8a8a}, {n:'wood', c:0x6b4226},
+  {n:'leaves', c:0x2f7d32}, {n:'sand', c:0xe0d39a}, {n:'brick', c:0xb03a2e}, {n:'planks', c:0xc8a165}];
+const world = new Uint8Array(W * H * D);
+const idx = (x, y, z) => x + z * W + y * W * D;
+const inside = (x, y, z) => x >= 0 && y >= 0 && z >= 0 && x < W && y < H && z < D;
+const get = (x, y, z) => inside(x, y, z) ? world[idx(x, y, z)] : 0;
+const edits = new Map(); // idx -> block, replayed for players who join later
+
+function rng(s) { return () => (s = (s * 1664525 + 1013904223) >>> 0) / 4294967296; }
+
+function generate(seed) {
+  const r = rng(seed);
+  const octave = (G, amp) => { // smooth value noise on a coarse grid
+    const gw = Math.ceil(W / G) + 2, g = Array.from({length: gw * gw}, r);
+    const s = t => t * t * (3 - 2 * t);
+    return (x, z) => {
+      const gx = Math.floor(x / G), gz = Math.floor(z / G), tx = s(x / G - gx), tz = s(z / G - gz);
+      const a = g[gx + gz * gw], b = g[gx + 1 + gz * gw], c = g[gx + (gz + 1) * gw], d = g[gx + 1 + (gz + 1) * gw];
+      return amp * ((a * (1 - tx) + b * tx) * (1 - tz) + (c * (1 - tx) + d * tx) * tz);
+    };
+  };
+  const o1 = octave(24, 16), o2 = octave(8, 5);
+  for (let x = 0; x < W; x++) for (let z = 0; z < D; z++) {
+    const h = Math.floor(8 + o1(x, z) + o2(x, z));
+    for (let y = 0; y <= h; y++)
+      world[idx(x, y, z)] = y < h - 3 ? 3 : y < h ? 2 : (h < 13 ? 6 : 1);
+  }
+  for (let i = 0; i < 60; i++) { // trees
+    const x = 2 + Math.floor(r() * (W - 4)), z = 2 + Math.floor(r() * (D - 4));
+    let y = H - 1; while (y > 0 && !get(x, y, z)) y--;
+    if (get(x, y, z) !== 1 || y > H - 9) continue;
+    for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) for (let dy = 3; dy <= 5; dy++)
+      if (Math.abs(dx) + Math.abs(dz) + (dy === 5 ? 2 : 0) <= 3) world[idx(x + dx, y + dy, z + dz)] = 5;
+    for (let dy = 1; dy <= 4; dy++) world[idx(x, y + dy, z)] = 4;
+  }
+}
+
+// ---------- rendering ----------
+const renderer = new THREE.WebGLRenderer({antialias: true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x8ec9f0);
+scene.fog = new THREE.Fog(0x8ec9f0, 40, 90);
+const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 200);
+camera.rotation.order = 'YXZ';
+function resize() { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); }
+addEventListener('resize', resize); resize();
+
+const FACES = [ // dir, corners (CCW from outside), brightness
+  [[1,0,0], [[1,0,0],[1,1,0],[1,1,1],[1,0,1]], .8], [[-1,0,0], [[0,0,1],[0,1,1],[0,1,0],[0,0,0]], .8],
+  [[0,1,0], [[0,1,1],[1,1,1],[1,1,0],[0,1,0]], 1], [[0,-1,0], [[0,0,0],[1,0,0],[1,0,1],[0,0,1]], .5],
+  [[0,0,1], [[1,0,1],[1,1,1],[0,1,1],[0,0,1]], .9], [[0,0,-1], [[0,0,0],[0,1,0],[1,1,0],[1,0,0]], .9]];
+const mat = new THREE.MeshBasicMaterial({vertexColors: true});
+const chunks = {};
+const col = new THREE.Color();
+
+function buildChunk(cx, cz) {
+  const pos = [], colors = [], index = [];
+  for (let x = cx * CS; x < cx * CS + CS; x++) for (let z = cz * CS; z < cz * CS + CS; z++) for (let y = 0; y < H; y++) {
+    const b = get(x, y, z); if (!b) continue;
+    const jitter = 0.92 + ((x * 73856093 ^ y * 19349663 ^ z * 83492791) >>> 0) % 100 / 1000; // fake texture
+    for (const [d, corners, shade] of FACES) {
+      if (get(x + d[0], y + d[1], z + d[2])) continue;
+      const n = pos.length / 3;
+      col.setHex(b === 1 && d[1] !== 1 ? 0x8b5a2b : BLOCKS[b].c).multiplyScalar(shade * jitter);
+      for (const c of corners) { pos.push(x + c[0], y + c[1], z + c[2]); colors.push(col.r, col.g, col.b); }
+      index.push(n, n + 1, n + 2, n, n + 2, n + 3);
+    }
+  }
+  const key = cx + ',' + cz;
+  if (chunks[key]) { scene.remove(chunks[key]); chunks[key].geometry.dispose(); }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  g.setIndex(index);
+  scene.add(chunks[key] = new THREE.Mesh(g, mat));
+}
+function buildAll() { for (let cx = 0; cx < W / CS; cx++) for (let cz = 0; cz < D / CS; cz++) buildChunk(cx, cz); }
+
+function setBlock(x, y, z, b, fromNet) {
+  if (!inside(x, y, z)) return;
+  world[idx(x, y, z)] = b; edits.set(idx(x, y, z), b);
+  const cx = Math.floor(x / CS), cz = Math.floor(z / CS);
+  buildChunk(cx, cz);
+  if (x % CS === 0 && cx > 0) buildChunk(cx - 1, cz);
+  if (x % CS === CS - 1 && cx < W / CS - 1) buildChunk(cx + 1, cz);
+  if (z % CS === 0 && cz > 0) buildChunk(cx, cz - 1);
+  if (z % CS === CS - 1 && cz < D / CS - 1) buildChunk(cx, cz + 1);
+  if (!fromNet) send({t: 'set', x, y, z, b});
+}
+
+const highlight = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(1.01, 1.01, 1.01)), new THREE.LineBasicMaterial({color: 0}));
+scene.add(highlight);
+
+// ---------- player ----------
+const me = {pos: new THREE.Vector3(), vy: 0, ground: false, yaw: 0, pitch: 0, block: 1, name: ''};
+const R = 0.3, TALL = 1.8, EYE = 1.6;
+function spawn() {
+  const x = W / 2 + Math.floor(Math.random() * 6), z = D / 2 + Math.floor(Math.random() * 6);
+  let y = H - 1; while (y > 0 && !get(x, y, z)) y--;
+  me.pos.set(x + .5, y + 1, z + .5); me.vy = 0;
+}
+function hits(p) {
+  for (let x = Math.floor(p.x - R); x <= Math.floor(p.x + R); x++)
+    for (let y = Math.floor(p.y); y <= Math.floor(p.y + TALL - .01); y++)
+      for (let z = Math.floor(p.z - R); z <= Math.floor(p.z + R); z++)
+        if (get(x, y, z)) return true;
+  return false;
+}
+function move(axis, amt) {
+  const steps = Math.ceil(Math.abs(amt) / 0.25) || 1;
+  for (let i = 0; i < steps; i++) {
+    me.pos[axis] += amt / steps;
+    if (hits(me.pos)) {
+      me.pos[axis] -= amt / steps;
+      if (axis === 'y') { if (amt < 0) me.ground = true; me.vy = 0; }
+      return;
+    }
+  }
+}
+
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.key >= '1' && e.key <= '8') selectBlock(+e.key);
+});
+addEventListener('keyup', e => keys[e.code] = false);
+addEventListener('wheel', e => selectBlock((me.block + (e.deltaY > 0 ? 0 : 6)) % 8 + 1));
+
+const locked = () => document.pointerLockElement === renderer.domElement;
+document.addEventListener('mousemove', e => {
+  if (!locked()) return;
+  me.yaw -= e.movementX * 0.0025;
+  me.pitch = Math.max(-1.55, Math.min(1.55, me.pitch - e.movementY * 0.0025));
+});
+const $ = id => document.getElementById(id);
+$('pause').onclick = () => renderer.domElement.requestPointerLock();
+document.addEventListener('pointerlockchange', () => $('pause').classList.toggle('hidden', locked()));
+addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('mousedown', e => {
+  if (!locked()) return;
+  const hit = raycast();
+  if (!hit) return;
+  if (e.button === 0) setBlock(hit.x, hit.y, hit.z, 0);
+  if (e.button === 2 && hit.px !== undefined) {
+    setBlock(hit.px, hit.py, hit.pz, me.block);
+    if (hits(me.pos)) setBlock(hit.px, hit.py, hit.pz, 0); // don't trap yourself
+  }
+});
+
+function selectBlock(b) {
+  me.block = b;
+  $('bar').innerHTML = BLOCKS.slice(1).map((B, i) =>
+    `<div class="${i + 1 === b ? 'sel' : ''}" style="background:#${B.c.toString(16).padStart(6, '0')}">${i + 1}</div>`).join('');
+}
+
+function raycast(max = 6) { // voxel DDA from the eye
+  const o = camera.position, d = new THREE.Vector3(); camera.getWorldDirection(d);
+  let x = Math.floor(o.x), y = Math.floor(o.y), z = Math.floor(o.z), px, py, pz;
+  const s = [Math.sign(d.x), Math.sign(d.y), Math.sign(d.z)];
+  const td = [Math.abs(1 / d.x), Math.abs(1 / d.y), Math.abs(1 / d.z)];
+  const first = (o, c, s, td) => s > 0 ? (c + 1 - o) * td : s < 0 ? (o - c) * td : Infinity;
+  const tm = [first(o.x, x, s[0], td[0]), first(o.y, y, s[1], td[1]), first(o.z, z, s[2], td[2])];
+  let t = 0;
+  while (t <= max) {
+    if (get(x, y, z)) return {x, y, z, px, py, pz};
+    px = x; py = y; pz = z;
+    const a = tm[0] < tm[1] ? (tm[0] < tm[2] ? 0 : 2) : (tm[1] < tm[2] ? 1 : 2);
+    t = tm[a]; tm[a] += td[a];
+    if (a === 0) x += s[0]; else if (a === 1) y += s[1]; else z += s[2];
+  }
+  return null;
+}
+
+// ---------- multiplayer (PeerJS: browser-to-browser, no server of our own) ----------
+const PREFIX = 'blockland-v1-';
+let peer, conns = [], isHost = false, seed = 0;
+const others = {}; // id -> {mesh, target, yaw}
+
+function send(msg) { for (const c of conns) if (c.open) c.send(msg); }
+
+function onMessage(msg, from) {
+  if (isHost) for (const c of conns) if (c !== from && c.open) c.send(msg); // host relays to everyone else
+  if (msg.t === 'init') { seed = msg.seed; generate(seed); for (const [i, b] of msg.edits) world[i] = b, edits.set(i, b); buildAll(); status(''); start(); }
+  if (msg.t === 'set') setBlock(msg.x, msg.y, msg.z, msg.b, true);
+  if (msg.t === 'pos') {
+    let o = others[msg.id];
+    if (!o) o = others[msg.id] = {mesh: makeAvatar(msg.name), target: new THREE.Vector3()};
+    o.target.set(msg.x, msg.y, msg.z); o.mesh.rotation.y = msg.yaw;
+  }
+  if (msg.t === 'bye') removeOther(msg.id);
+}
+function removeOther(id) { if (others[id]) { scene.remove(others[id].mesh); delete others[id]; } }
+
+function makeAvatar(name) {
+  const g = new THREE.Group();
+  let h = 0; for (const ch of name) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  const body = new THREE.Mesh(new THREE.BoxGeometry(.6, 1.2, .35), new THREE.MeshBasicMaterial({color: new THREE.Color().setHSL(h % 360 / 360, .6, .5)}));
+  body.position.y = .6;
+  const head = new THREE.Mesh(new THREE.BoxGeometry(.5, .5, .5), new THREE.MeshBasicMaterial({color: 0xf1c27d}));
+  head.position.y = 1.45;
+  const cv = document.createElement('canvas'); cv.width = 256; cv.height = 64;
+  const cx = cv.getContext('2d'); cx.font = 'bold 36px sans-serif'; cx.textAlign = 'center';
+  cx.fillStyle = '#0008'; cx.fillRect(0, 8, 256, 48); cx.fillStyle = '#fff'; cx.fillText(name, 128, 46);
+  const label = new THREE.Sprite(new THREE.SpriteMaterial({map: new THREE.CanvasTexture(cv), depthTest: false}));
+  label.scale.set(2, .5, 1); label.position.y = 2.2;
+  g.add(body, head, label); scene.add(g);
+  return g;
+}
+
+function wire(c) {
+  c.on('data', m => onMessage(m, c));
+  c.on('close', () => {
+    conns = conns.filter(x => x !== c);
+    removeOther(c.peer);
+    if (isHost) send({t: 'bye', id: c.peer}); else status('Disconnected from host.');
+  });
+}
+
+function status(s) { $('status').textContent = s; $('invite').textContent = s; }
+const myName = () => ($('name').value.trim() || 'Player').slice(0, 16);
+
+$('host').onclick = () => {
+  me.name = myName(); isHost = true;
+  seed = Math.floor(Math.random() * 1e9); generate(seed); buildAll(); start();
+  const code = Math.random().toString(36).slice(2, 7);
+  peer = new Peer(PREFIX + code);
+  peer.on('open', () => {
+    const link = location.origin + location.pathname + '?room=' + code;
+    $('invite').innerHTML = `Room code: <b>${code}</b><br>Send this link to your friend:<br><input value="${link}" size="45" readonly onclick="this.select()">`;
+    hud.room = code;
+  });
+  peer.on('connection', c => {
+    conns.push(c); wire(c);
+    c.on('open', () => c.send({t: 'init', seed, edits: [...edits]}));
+  });
+  peer.on('error', e => status('Online play unavailable (' + e.type + '). You can still play solo.'));
+};
+
+$('join').onclick = () => {
+  const code = $('code').value.trim().toLowerCase();
+  if (!code) return status('Type the room code first.');
+  me.name = myName(); status('Connecting…');
+  peer = new Peer();
+  peer.on('open', () => {
+    const c = peer.connect(PREFIX + code, {reliable: true});
+    conns = [c]; wire(c);
+    setTimeout(() => { if (!running) status('Still connecting… if this hangs, both of you reload and try again.'); }, 15000);
+  });
+  peer.on('error', e => status(e.type === 'peer-unavailable' ? 'No world with that code. Is your friend still hosting?' : 'Connection error: ' + e.type));
+};
+
+const room = new URLSearchParams(location.search).get('room');
+if (room) $('code').value = room;
+try { $('name').value = localStorage.getItem('name') || ''; } catch {}
+$('name').onchange = () => { try { localStorage.setItem('name', $('name').value); } catch {} };
+
+// ---------- loop ----------
+const hud = {room: ''};
+let running = false, last = 0, lastSend = 0;
+function start() {
+  if (running) return; running = true;
+  $('menu').classList.add('hidden'); $('pause').classList.remove('hidden');
+  spawn(); selectBlock(1);
+  renderer.domElement.requestPointerLock();
+  requestAnimationFrame(loop);
+}
+
+function loop(now) {
+  const dt = Math.min((now - last) / 1000, 0.05); last = now;
+  if (locked()) {
+    const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0), s = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+    const sp = (keys.ShiftLeft ? 8 : 5) * dt, len = Math.hypot(f, s) || 1;
+    const sin = Math.sin(me.yaw), cos = Math.cos(me.yaw);
+    move('x', (-sin * f + cos * s) / len * sp);
+    move('z', (-cos * f - sin * s) / len * sp);
+    if (keys.Space && me.ground) me.vy = 8.5;
+  }
+  me.vy = Math.max(me.vy - 25 * dt, -30);
+  me.ground = false;
+  move('y', me.vy * dt);
+  if (me.pos.y < -10) spawn();
+
+  camera.position.set(me.pos.x, me.pos.y + EYE, me.pos.z);
+  camera.rotation.set(me.pitch, me.yaw, 0);
+
+  const hit = locked() && raycast();
+  highlight.visible = !!hit;
+  if (hit) highlight.position.set(hit.x + .5, hit.y + .5, hit.z + .5);
+
+  for (const o of Object.values(others)) o.mesh.position.lerp(o.target, Math.min(1, dt * 12));
+  if (now - lastSend > 80 && peer) {
+    lastSend = now;
+    send({t: 'pos', id: peer.id, name: me.name, x: me.pos.x, y: me.pos.y, z: me.pos.z, yaw: me.yaw});
+  }
+  const n = Object.keys(others).length;
+  $('hud').textContent = `${me.name}${hud.room ? ' · room ' + hud.room : ''} · ${n} friend${n === 1 ? '' : 's'} online · ${BLOCKS[me.block].n}`;
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
