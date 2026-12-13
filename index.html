@@ -7,7 +7,7 @@
 <style>
   html,body{margin:0;height:100%;overflow:hidden;background:#8ec9f0;font-family:system-ui,sans-serif}
   canvas{display:block}
-  .overlay{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#0009;color:#fff;text-align:center}
+  .overlay{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#0009;color:#fff;text-align:center;z-index:10}
   .overlay h1{font-size:48px;margin:0;letter-spacing:2px}
   input,button{font-size:18px;padding:8px 14px;border-radius:6px;border:0}
   button{background:#4caf50;color:#fff;cursor:pointer}
@@ -20,9 +20,15 @@
   #cross:before{left:8px;width:2px;height:18px}
   #cross:after{top:8px;height:2px;width:18px}
   #bar{position:fixed;bottom:12px;left:50%;transform:translateX(-50%);display:flex;gap:4px}
-  #bar div{width:40px;height:40px;border:3px solid #0007;color:#fff;font-size:11px;text-shadow:0 1px 1px #000;box-sizing:border-box;padding:2px}
+  #bar div{position:relative;width:46px;height:46px;border:3px solid #0007;background:#0005;color:#fff;font-size:24px;text-align:center;line-height:40px;box-sizing:border-box}
   #bar div.sel{border-color:#fff;transform:translateY(-4px)}
-  #bar .sword{background:#3a3f47;font-size:22px;text-align:center;line-height:30px}
+  #bar img{width:40px;height:40px}
+  #bar span{position:absolute;left:2px;top:0;font-size:11px;line-height:12px;text-shadow:0 1px 1px #000}
+  #items{display:grid;grid-template-columns:repeat(auto-fill,92px);gap:8px;width:min(860px,92vw);max-height:62vh;overflow:auto;justify-content:center}
+  #items button{background:#ffffff1a;font-size:12px;padding:6px 2px;display:flex;flex-direction:column;align-items:center;gap:2px}
+  #items button:hover{background:#ffffff40}
+  #items img{width:56px;height:56px}
+  #items button{font-size:12px}
   #stats{position:fixed;bottom:66px;left:50%;transform:translateX(-50%);color:#fff;text-shadow:0 1px 2px #000;font-size:16px;white-space:nowrap}
   #stats .heart{color:#ff4d4d}
   #toast{position:fixed;top:22%;left:50%;transform:translateX(-50%);color:#fff;font-size:22px;text-shadow:0 2px 3px #000;pointer-events:none;text-align:center}
@@ -37,12 +43,18 @@
   <button id="host">New world</button>
   <div class="row"><input id="code" placeholder="Room code" size="8"><button id="join">Join friend</button></div>
   <p id="status"></p>
-  <p class="help">WASD move · Space jump · Mouse look · Left click break · Right click place · 1–8 or wheel pick block · 9 sword: left click hits animals, right click or E eats meat · Esc pause</p>
+  <p class="help">WASD move · Space jump · Mouse look · Left click break · Right click place · 1–9 or wheel pick slot · B build menu (furniture!) · 9 sword: left click hits animals, right click or E eats meat · Esc pause</p>
 </div>
 <div id="pause" class="overlay hidden">
   <h1>Paused</h1>
   <p>Click anywhere to play</p>
   <p id="invite"></p>
+</div>
+<div id="build" class="overlay hidden">
+  <h1>Build menu</h1>
+  <p>Pick something for hotbar slot <b id="slotn"></b>. Right click places it; furniture faces you. Right click a door to open it.</p>
+  <div id="items"></div>
+  <button id="closebuild">Close (B)</button>
 </div>
 <div id="hud"></div>
 <div id="cross"></div>
@@ -57,9 +69,46 @@ import * as THREE from 'three';
 
 // ---------- world ----------
 const W = 96, H = 48, D = 96, CS = 16;
-const BLOCKS = [null,
-  {n:'grass', c:0x5fa83b}, {n:'dirt', c:0x8b5a2b}, {n:'stone', c:0x8a8a8a}, {n:'wood', c:0x6b4226},
-  {n:'leaves', c:0x2f7d32}, {n:'sand', c:0xe0d39a}, {n:'brick', c:0xb03a2e}, {n:'planks', c:0xc8a165}];
+// An item is what you pick in the build menu. Most are plain cubes; furniture is made of boxes
+// [x0,y0,z0,x1,y1,z1,color?] in block units, with its back on the -z side. `rot` items get 4 block ids, one per facing.
+const WOOD = 0x6b4226, PLANK = 0xc8a165, WHITE = 0xf0f0f0;
+const ITEMS = [
+  {n:'grass', c:0x5fa83b}, {n:'dirt', c:0x8b5a2b}, {n:'stone', c:0x8a8a8a}, {n:'wood', c:WOOD},
+  {n:'leaves', c:0x2f7d32}, {n:'sand', c:0xe0d39a}, {n:'brick', c:0xb03a2e}, {n:'planks', c:PLANK},
+  // ids 1-8 above must keep their order (saved worlds store block ids). Add new items at the end.
+  {n:'glass', c:0xbfe6ff, glass:true},
+  {n:'white wall', c:WHITE}, {n:'grey wall', c:0x9e9e9e}, {n:'black', c:0x2b2b2b},
+  {n:'stone bricks', c:0x7d7d85}, {n:'marble', c:0xf4f1ea}, {n:'dark wood', c:0x4a2f1b}, {n:'roof', c:0x8e3b2e},
+  {n:'red', c:0xd63c3c}, {n:'orange', c:0xf08a24}, {n:'yellow', c:0xf2d43a}, {n:'green', c:0x45b04a},
+  {n:'blue', c:0x3a6fd8}, {n:'purple', c:0x8e4fc9}, {n:'pink', c:0xf29bc4},
+  {n:'lamp', c:0xfff1a8, glow:true},
+  {n:'half block', c:PLANK, boxes:[[0,0,0,1,.5,1]]},
+  {n:'stairs', c:PLANK, rot:true, boxes:[[0,0,0,1,.5,1],[0,.5,0,1,1,.5]]},
+  {n:'door', c:0x8a5a33, rot:true, door:1, boxes:[[0,0,.42,1,1,.58],[.78,.45,.58,.88,.55,.66,0xd4af37]]},
+  {n:'open door', c:0x8a5a33, rot:true, door:-1, hidden:true, pass:true, boxes:[[0,0,0,.16,1,1]]},
+  {n:'fence', c:WOOD, rot:true, boxes:[[.4,0,.4,.6,1,.6],[0,.6,.45,1,.7,.55],[0,.25,.45,1,.35,.55]]},
+  {n:'table', c:PLANK, boxes:[[0,.85,0,1,1,1],[.05,0,.05,.15,.85,.15],[.85,0,.05,.95,.85,.15],[.05,0,.85,.15,.85,.95],[.85,0,.85,.95,.85,.95]]},
+  {n:'chair', c:PLANK, rot:true, boxes:[[.2,.45,.2,.8,.55,.8],[.2,0,.2,.28,.45,.28],[.72,0,.2,.8,.45,.28],[.2,0,.72,.28,.45,.8],[.72,0,.72,.8,.45,.8],[.2,.55,.2,.8,1,.28]]},
+  {n:'sofa', c:0x3f6fb5, rot:true, boxes:[[0,0,0,1,.45,1],[0,.45,0,1,.9,.3],[0,.45,.3,.12,.65,1],[.88,.45,.3,1,.65,1]]},
+  {n:'bed', c:0xd63c3c, rot:true, boxes:[[0,0,0,1,.3,1,WOOD],[0,.3,.3,1,.5,1],[0,.3,0,1,.5,.3,WHITE],[.15,.5,.05,.85,.62,.25,WHITE]]},
+  {n:'bookshelf', c:WOOD, boxes:[[0,0,0,.08,1,1],[.92,0,0,1,1,1],[0,0,0,1,.08,1],[0,.46,0,1,.54,1],[0,.92,0,1,1,1],[.08,.08,.1,.92,.46,.9,0x2f5fa8],[.08,.54,.1,.92,.92,.9,0xa83232]]},
+  {n:'kitchen counter', c:WHITE, rot:true, boxes:[[0,0,.05,1,.88,1],[0,.88,0,1,1,1,0x333333]]},
+  {n:'fridge', c:0xe8eef2, rot:true, boxes:[[.05,0,.05,.95,1,.95],[.8,.3,.95,.88,.7,1,0x777777]]},
+  {n:'tv', c:0x222222, rot:true, boxes:[[.3,0,.4,.7,.1,.6,0x555555],[.45,.1,.47,.55,.3,.53,0x555555],[0,.3,.45,1,.9,.55]]},
+  {n:'plant', c:0x3c9a3c, pass:true, boxes:[[.3,0,.3,.7,.35,.7,0xb5562f],[.35,.35,.35,.65,.75,.65],[.25,.6,.25,.75,.9,.75]]},
+  {n:'carpet', c:0xb83a5a, pass:true, boxes:[[0,0,0,1,.06,1]]},
+  {n:'sword', c:0xcfd8e0, sword:true},
+];
+const BL = [null]; // block id -> {n, c, glass, pass, door, boxes (rotated), item, r, toggle}
+for (const [i, it] of ITEMS.entries()) {
+  if (it.sword) continue;
+  it.id = BL.length;
+  for (let r = 0; r < (it.rot ? 4 : 1); r++) BL.push({...it, item: i, r, boxes: it.boxes?.map(b => rotBox(b, r))});
+}
+for (const B of BL) if (B?.door) B.toggle = ITEMS[B.item + B.door].id + B.r; // door <-> open door, same facing
+function rotBox([x0, y0, z0, x1, y1, z1, c], r) { for (; r > 0; r--) [x0, z0, x1, z1] = [z0, 1 - x1, z1, 1 - x0]; return [x0, y0, z0, x1, y1, z1, c]; }
+const UNIT = [0, 0, 0, 1, 1, 1];
+const opaque = b => b && !BL[b].boxes && !BL[b].glass;
 const world = new Uint8Array(W * H * D);
 const idx = (x, y, z) => x + z * W + y * W * D;
 const inside = (x, y, z) => x >= 0 && y >= 0 && z >= 0 && x < W && y < H && z < D;
@@ -112,29 +161,41 @@ const FACES = [ // dir, corners (CCW from outside), brightness
   [[0,1,0], [[0,1,1],[1,1,1],[1,1,0],[0,1,0]], 1], [[0,-1,0], [[0,0,0],[1,0,0],[1,0,1],[0,0,1]], .5],
   [[0,0,1], [[1,0,1],[1,1,1],[0,1,1],[0,0,1]], .9], [[0,0,-1], [[0,0,0],[0,1,0],[1,1,0],[1,0,0]], .9]];
 const mat = new THREE.MeshBasicMaterial({vertexColors: true});
+const glassMat = new THREE.MeshBasicMaterial({vertexColors: true, transparent: true, opacity: .4, depthWrite: false});
 const chunks = {};
 const col = new THREE.Color();
 
+function emit(A, x, y, z, [x0, y0, z0, x1, y1, z1], corners, hex, shade) { // one face of a box
+  const n = A.pos.length / 3;
+  col.setHex(hex).multiplyScalar(shade);
+  for (const [cx, cy, cz] of corners) { A.pos.push(x + (cx ? x1 : x0), y + (cy ? y1 : y0), z + (cz ? z1 : z0)); A.colors.push(col.r, col.g, col.b); }
+  A.index.push(n, n + 1, n + 2, n, n + 2, n + 3);
+}
+function toGeometry(A) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(A.pos, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(A.colors, 3));
+  g.setIndex(A.index);
+  return g;
+}
 function buildChunk(cx, cz) {
-  const pos = [], colors = [], index = [];
+  const solid = {pos: [], colors: [], index: []}, glass = {pos: [], colors: [], index: []};
   for (let x = cx * CS; x < cx * CS + CS; x++) for (let z = cz * CS; z < cz * CS + CS; z++) for (let y = 0; y < H; y++) {
     const b = get(x, y, z); if (!b) continue;
-    const jitter = 0.92 + ((x * 73856093 ^ y * 19349663 ^ z * 83492791) >>> 0) % 100 / 1000; // fake texture
+    const B = BL[b];
+    const jitter = B.glow ? 1 : 0.92 + ((x * 73856093 ^ y * 19349663 ^ z * 83492791) >>> 0) % 100 / 1000; // fake texture
     for (const [d, corners, shade] of FACES) {
-      if (get(x + d[0], y + d[1], z + d[2])) continue;
-      const n = pos.length / 3;
-      col.setHex(b === 1 && d[1] !== 1 ? 0x8b5a2b : BLOCKS[b].c).multiplyScalar(shade * jitter);
-      for (const c of corners) { pos.push(x + c[0], y + c[1], z + c[2]); colors.push(col.r, col.g, col.b); }
-      index.push(n, n + 1, n + 2, n, n + 2, n + 3);
+      const s = B.glow ? 1 : shade * jitter;
+      if (B.boxes) { for (const bx of B.boxes) emit(solid, x, y, z, bx, corners, bx[6] ?? B.c, s); continue; }
+      const nb = get(x + d[0], y + d[1], z + d[2]);
+      if (opaque(nb) || (B.glass && nb && BL[nb].glass)) continue;
+      emit(B.glass ? glass : solid, x, y, z, UNIT, corners, b === 1 && d[1] !== 1 ? 0x8b5a2b : B.c, s);
     }
   }
   const key = cx + ',' + cz;
-  if (chunks[key]) { scene.remove(chunks[key]); chunks[key].geometry.dispose(); }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  g.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  g.setIndex(index);
-  scene.add(chunks[key] = new THREE.Mesh(g, mat));
+  for (const m of chunks[key] || []) { scene.remove(m); m.geometry.dispose(); }
+  chunks[key] = [new THREE.Mesh(toGeometry(solid), mat), new THREE.Mesh(toGeometry(glass), glassMat)];
+  scene.add(...chunks[key]);
 }
 function buildAll() { for (let cx = 0; cx < W / CS; cx++) for (let cz = 0; cz < D / CS; cz++) buildChunk(cx, cz); }
 
@@ -156,7 +217,6 @@ scene.add(new THREE.HemisphereLight(0xffffff, 0x556644, 2)); // lights only affe
 const sun = new THREE.DirectionalLight(0xffffff, 1.5); sun.position.set(1, 2, 1.5); scene.add(sun);
 
 // ---------- sword (held in front of the camera) ----------
-const SWORD = 9;
 scene.add(camera);
 const sword = new THREE.Group();
 for (const [w, h, l, c, y] of [[.07, .6, .03, 0xcfd8e0, .4], [.25, .05, .07, 0x6b4226, .1], [.06, .2, .06, 0x6b4226, -.02]]) {
@@ -267,19 +327,25 @@ let toastTimer;
 function toast(s) { $('toast').textContent = s; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').textContent = '', 3000); }
 
 // ---------- player ----------
-const me = {pos: new THREE.Vector3(), vy: 0, ground: false, yaw: 0, pitch: 0, block: 1, name: '',
+const me = {pos: new THREE.Vector3(), vy: 0, ground: false, yaw: 0, pitch: 0, name: '',
+            slot: 1, bar: [0, 1, 2, 3, 6, 7, 8, 9, ITEMS.findIndex(i => i.sword)], // hotbar holds item indexes
             health: 10, hunger: 10, food: 0, hungerT: 0, healT: 0};
+const held = () => ITEMS[me.bar[me.slot - 1]];
 const R = 0.3, TALL = 1.8, EYE = 1.6;
 function spawn() {
   const x = W / 2 + Math.floor(Math.random() * 6), z = D / 2 + Math.floor(Math.random() * 6);
   let y = H - 1; while (y > 0 && !get(x, y, z)) y--;
   me.pos.set(x + .5, y + 1, z + .5); me.vy = 0;
 }
-function hits(p) {
+function hits(p) { // does a player standing at p overlap anything solid? Furniture collides by its boxes.
   for (let x = Math.floor(p.x - R); x <= Math.floor(p.x + R); x++)
     for (let y = Math.floor(p.y); y <= Math.floor(p.y + TALL - .01); y++)
-      for (let z = Math.floor(p.z - R); z <= Math.floor(p.z + R); z++)
-        if (get(x, y, z)) return true;
+      for (let z = Math.floor(p.z - R); z <= Math.floor(p.z + R); z++) {
+        const b = get(x, y, z); if (!b || BL[b].pass) continue;
+        if (!BL[b].boxes) return true;
+        if (BL[b].boxes.some(([x0, y0, z0, x1, y1, z1]) => p.x + R > x + x0 && p.x - R < x + x1 &&
+            p.y + TALL > y + y0 && p.y < y + y1 && p.z + R > z + z0 && p.z - R < z + z1)) return true;
+      }
   return false;
 }
 function move(axis, amt) {
@@ -287,6 +353,9 @@ function move(axis, amt) {
   for (let i = 0; i < steps; i++) {
     me.pos[axis] += amt / steps;
     if (hits(me.pos)) {
+      if (axis !== 'y' && me.ground) { // walk up half blocks and stairs
+        me.pos.y += .55; if (!hits(me.pos)) continue; me.pos.y -= .55;
+      }
       me.pos[axis] -= amt / steps;
       if (axis === 'y') { if (amt < 0) me.ground = true; me.vy = 0; }
       return;
@@ -297,11 +366,12 @@ function move(axis, amt) {
 const keys = {};
 addEventListener('keydown', e => {
   keys[e.code] = true;
-  if (e.key >= '1' && e.key <= '9') selectBlock(+e.key);
+  if (e.key >= '1' && e.key <= '9') selectSlot(+e.key);
   if (e.code === 'KeyE' && locked()) eat();
+  if (e.code === 'KeyB' && running) buildOpen() ? closeBuild() : openBuild();
 });
 addEventListener('keyup', e => keys[e.code] = false);
-addEventListener('wheel', e => selectBlock((me.block + (e.deltaY > 0 ? 0 : 7)) % 9 + 1));
+addEventListener('wheel', e => { if (locked()) selectSlot((me.slot + (e.deltaY > 0 ? 0 : 7)) % 9 + 1); });
 
 const locked = () => document.pointerLockElement === renderer.domElement;
 document.addEventListener('mousemove', e => {
@@ -311,27 +381,75 @@ document.addEventListener('mousemove', e => {
 });
 const $ = id => document.getElementById(id);
 $('pause').onclick = () => renderer.domElement.requestPointerLock();
-document.addEventListener('pointerlockchange', () => $('pause').classList.toggle('hidden', locked()));
+document.addEventListener('pointerlockchange', () => $('pause').classList.toggle('hidden', locked() || buildOpen()));
 addEventListener('contextmenu', e => e.preventDefault());
+const facing = () => ((Math.round(me.yaw / (Math.PI / 2)) % 4) + 4) % 4;
+function place(x, y, z, id) {
+  if (get(x, y, z)) return false;
+  setBlock(x, y, z, id);
+  if (hits(me.pos)) { setBlock(x, y, z, 0); return false; } // don't trap yourself
+  return true;
+}
+const doorHalves = (x, y, z) => [y - 1, y, y + 1].filter(yy => BL[get(x, yy, z)]?.door);
 addEventListener('mousedown', e => {
   if (!locked()) return;
-  if (me.block === SWORD) { if (e.button === 0) attack(); if (e.button === 2) eat(); return; }
+  const it = held();
+  if (it.sword) { if (e.button === 0) attack(); if (e.button === 2) eat(); return; }
   const hit = raycast();
   if (!hit) return;
-  if (e.button === 0) setBlock(hit.x, hit.y, hit.z, 0);
-  if (e.button === 2 && hit.px !== undefined) {
-    setBlock(hit.px, hit.py, hit.pz, me.block);
-    if (hits(me.pos)) setBlock(hit.px, hit.py, hit.pz, 0); // don't trap yourself
+  const target = BL[get(hit.x, hit.y, hit.z)];
+  if (e.button === 0) {
+    if (target.door) for (const y of doorHalves(hit.x, hit.y, hit.z)) setBlock(hit.x, y, hit.z, 0);
+    else setBlock(hit.x, hit.y, hit.z, 0);
+  }
+  if (e.button === 2) {
+    if (target.door) { // open / close both halves
+      for (const y of doorHalves(hit.x, hit.y, hit.z)) setBlock(hit.x, y, hit.z, BL[get(hit.x, y, hit.z)].toggle);
+      return;
+    }
+    if (hit.px === undefined) return;
+    const id = it.id + (it.rot ? facing() : 0);
+    if (place(hit.px, hit.py, hit.pz, id) && it.door) place(hit.px, hit.py + 1, hit.pz, id); // doors are 2 high
   }
 });
 
-function selectBlock(b) {
-  me.block = b;
-  $('bar').innerHTML = BLOCKS.slice(1).map((B, i) =>
-    `<div class="${i + 1 === b ? 'sel' : ''}" style="background:#${B.c.toString(16).padStart(6, '0')}">${i + 1}</div>`).join('')
-    + `<div class="sword ${b === SWORD ? 'sel' : ''}">🗡️</div>`;
-  sword.visible = b === SWORD;
+// ---------- hotbar & build menu ----------
+const icons = makeIcons();
+function makeIcons() { // small 3D picture of every item, drawn once
+  const r = new THREE.WebGLRenderer({alpha: true, antialias: true, preserveDrawingBuffer: true}); r.setSize(64, 64);
+  const cam = new THREE.OrthographicCamera(-.95, .95, .95, -.95, .1, 10);
+  cam.position.set(2.1, 1.8, 2.5); cam.lookAt(.5, .5, .5);
+  const out = ITEMS.map(it => {
+    if (it.sword) return null;
+    const A = {pos: [], colors: [], index: []}, B = BL[it.id];
+    for (const [, corners, shade] of FACES) for (const bx of B.boxes || [UNIT]) emit(A, 0, 0, 0, bx, corners, bx[6] ?? B.c, B.glow ? 1 : shade);
+    const s = new THREE.Scene(), g = toGeometry(A);
+    s.add(new THREE.Mesh(g, B.glass ? glassMat : mat));
+    r.render(s, cam); g.dispose();
+    return r.domElement.toDataURL();
+  });
+  r.dispose();
+  return out;
 }
+const iconHtml = i => ITEMS[i].sword ? '🗡️' : `<img src="${icons[i]}" alt="">`;
+function selectSlot(n) {
+  me.slot = n;
+  $('bar').innerHTML = me.bar.map((item, i) => `<div class="${i + 1 === n ? 'sel' : ''}" title="${ITEMS[item].n}">${iconHtml(item)}<span>${i + 1}</span></div>`).join('');
+  sword.visible = !!held().sword;
+}
+const buildOpen = () => !$('build').classList.contains('hidden');
+function openBuild() {
+  $('slotn').textContent = me.slot;
+  $('items').innerHTML = ITEMS.map((it, i) => it.hidden ? '' : `<button data-i="${i}">${iconHtml(i)}${it.n}</button>`).join('');
+  $('build').classList.remove('hidden'); $('pause').classList.add('hidden');
+  document.exitPointerLock();
+}
+function closeBuild() { $('build').classList.add('hidden'); renderer.domElement.requestPointerLock(); }
+$('items').onclick = e => {
+  const b = e.target.closest('button'); if (!b) return;
+  me.bar[me.slot - 1] = +b.dataset.i; selectSlot(me.slot); closeBuild();
+};
+$('closebuild').onclick = closeBuild;
 
 function raycast(max = 6) { // voxel DDA from the eye
   const o = camera.position, d = new THREE.Vector3(); camera.getWorldDirection(d);
@@ -421,7 +539,7 @@ function loadSave() { try { return JSON.parse(localStorage.getItem(SAVE_KEY)); }
 function save() {
   if (!running) return;
   try { localStorage.setItem(SAVE_KEY, JSON.stringify({seed, edits: [...edits], pos: me.pos.toArray(),
-    me: {health: me.health, hunger: me.hunger, food: me.food}})); }
+    me: {health: me.health, hunger: me.hunger, food: me.food, bar: me.bar}})); }
   catch { status('Could not save the world (browser storage is full or blocked).'); }
 }
 setInterval(save, 5000);
@@ -474,7 +592,7 @@ if (room) $('code').value = room;
 try { $('name').value = localStorage.getItem('name') || ''; } catch {}
 $('name').onchange = () => { try { localStorage.setItem('name', $('name').value); } catch {} };
 
-window.blockland = {me, mobs}; // for poking around in the browser console
+window.blockland = {me, mobs, ITEMS, setBlock, get}; // for poking around in the browser console
 
 // ---------- loop ----------
 const hud = {room: ''};
@@ -482,7 +600,7 @@ let running = false, last = 0, lastSend = 0;
 function start() {
   if (running) return; running = true;
   $('menu').classList.add('hidden'); $('pause').classList.remove('hidden');
-  spawn(); selectBlock(1);
+  spawn(); selectSlot(me.slot);
   renderer.domElement.requestPointerLock();
   requestAnimationFrame(loop);
 }
@@ -505,7 +623,7 @@ function loop(now) {
   camera.position.set(me.pos.x, me.pos.y + EYE, me.pos.z);
   camera.rotation.set(me.pitch, me.yaw, 0);
 
-  const hit = locked() && me.block !== SWORD && raycast();
+  const hit = locked() && !held().sword && raycast();
   highlight.visible = !!hit;
   if (hit) highlight.position.set(hit.x + .5, hit.y + .5, hit.z + .5);
 
@@ -531,7 +649,7 @@ function loop(now) {
       [id, m.type, +m.pos.x.toFixed(2), m.pos.y, +m.pos.z.toFixed(2), +m.yaw.toFixed(2), m.hurt])});
   }
   const n = Object.keys(others).length;
-  $('hud').textContent = `${me.name}${hud.room ? ' · room ' + hud.room : ''} · ${n} friend${n === 1 ? '' : 's'} online · ${me.block === SWORD ? 'sword' : BLOCKS[me.block].n}`;
+  $('hud').textContent = `${me.name}${hud.room ? ' · room ' + hud.room : ''} · ${n} friend${n === 1 ? '' : 's'} online · ${held().n} · B: build menu`;
   $('stats').innerHTML = `<span class="heart">${'♥'.repeat(me.health)}${'♡'.repeat(10 - me.health)}</span> &nbsp; 🍗 ${me.hunger}/10 &nbsp; 🥩 ${me.food}`;
 
   renderer.render(scene, camera);
