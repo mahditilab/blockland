@@ -22,6 +22,10 @@
   #bar{position:fixed;bottom:12px;left:50%;transform:translateX(-50%);display:flex;gap:4px}
   #bar div{width:40px;height:40px;border:3px solid #0007;color:#fff;font-size:11px;text-shadow:0 1px 1px #000;box-sizing:border-box;padding:2px}
   #bar div.sel{border-color:#fff;transform:translateY(-4px)}
+  #bar .sword{background:#3a3f47;font-size:22px;text-align:center;line-height:30px}
+  #stats{position:fixed;bottom:66px;left:50%;transform:translateX(-50%);color:#fff;text-shadow:0 1px 2px #000;font-size:16px;white-space:nowrap}
+  #stats .heart{color:#ff4d4d}
+  #toast{position:fixed;top:22%;left:50%;transform:translateX(-50%);color:#fff;font-size:22px;text-shadow:0 2px 3px #000;pointer-events:none;text-align:center}
   .hidden{display:none!important}
 </style>
 </head>
@@ -33,7 +37,7 @@
   <button id="host">New world</button>
   <div class="row"><input id="code" placeholder="Room code" size="8"><button id="join">Join friend</button></div>
   <p id="status"></p>
-  <p class="help">WASD move · Space jump · Mouse look · Left click break · Right click place · 1–8 or wheel pick block · Esc pause</p>
+  <p class="help">WASD move · Space jump · Mouse look · Left click break · Right click place · 1–8 or wheel pick block · 9 sword: left click hits animals, right click or E eats meat · Esc pause</p>
 </div>
 <div id="pause" class="overlay hidden">
   <h1>Paused</h1>
@@ -43,6 +47,8 @@
 <div id="hud"></div>
 <div id="cross"></div>
 <div id="bar"></div>
+<div id="stats"></div>
+<div id="toast"></div>
 
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js"}}</script>
@@ -146,9 +152,123 @@ function setBlock(x, y, z, b, fromNet) {
 
 const highlight = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(1.01, 1.01, 1.01)), new THREE.LineBasicMaterial({color: 0}));
 scene.add(highlight);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x556644, 2)); // lights only affect animals; blocks have baked shading
+const sun = new THREE.DirectionalLight(0xffffff, 1.5); sun.position.set(1, 2, 1.5); scene.add(sun);
+
+// ---------- sword (held in front of the camera) ----------
+const SWORD = 9;
+scene.add(camera);
+const sword = new THREE.Group();
+for (const [w, h, l, c, y] of [[.07, .6, .03, 0xcfd8e0, .4], [.25, .05, .07, 0x6b4226, .1], [.06, .2, .06, 0x6b4226, -.02]]) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, l), new THREE.MeshBasicMaterial({color: c})); m.position.y = y; sword.add(m);
+}
+sword.position.set(.45, -.42, -.75); sword.scale.setScalar(.55);
+camera.add(sword);
+let swing = 0;
+
+// ---------- animals (the host moves them; everyone else just draws what the host sends) ----------
+const MOB = {
+  pig:     {hp: 3, meat: 2, body: [.9, .6, 1.1, 0xf2a7a7], head: [.55, 0xf2a7a7], snout: 0xd77b7b, legs: [.25, .35, 0xd88e8e]},
+  sheep:   {hp: 3, meat: 2, body: [1, .75, 1.2, 0xf2f2f2], head: [.45, 0x5a4a42], legs: [.22, .45, 0x5a4a42]},
+  chicken: {hp: 2, meat: 1, body: [.45, .45, .6, 0xffffff], head: [.3, 0xffffff], snout: 0xf0a020, legs: [.08, .3, 0xf0a020]},
+};
+const MAX_MOBS = 12;
+const mobs = {}; // id -> {type, pos, yaw, hp, timer, walking, panic, hurt, mesh}
+let mobSeq = 0;
+
+function makeMob(type, id) {
+  const d = MOB[type], g = new THREE.Group();
+  const box = (w, h, l, c, x, y, z) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, l), new THREE.MeshLambertMaterial({color: c}));
+    m.position.set(x, y, z); m.userData.c = c; g.add(m);
+  };
+  const [w, h, l, c] = d.body, [lw, lh, lc] = d.legs, hs = d.head[0];
+  box(w, h, l, c, 0, lh + h / 2, 0);
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) box(lw, lh, lw, lc, sx * (w - lw) / 2, lh / 2, sz * (l - lw) / 2);
+  box(hs, hs, hs, d.head[1], 0, lh + h * .85, -l / 2 - hs / 2 + .05);
+  if (d.snout) box(hs * .5, hs * .3, .12, d.snout, 0, lh + h * .75, -l / 2 - hs + .02);
+  g.userData.mobId = String(id);
+  scene.add(g);
+  return g;
+}
+function addMob(id, type, x, y, z) {
+  mobs[id] = {type, pos: new THREE.Vector3(x, y, z), yaw: Math.random() * 6.28, hp: MOB[type].hp,
+              timer: 0, walking: false, panic: 0, hurt: 0, mesh: makeMob(type, id)};
+  mobs[id].mesh.position.set(x, y, z);
+}
+function removeMob(id) { if (mobs[id]) { scene.remove(mobs[id].mesh); delete mobs[id]; } }
+
+function groundAt(x, y, z) { // feet height an animal would stand at, or null if it can't stand there
+  const bx = Math.floor(x), bz = Math.floor(z);
+  for (let by = Math.floor(y) + 1; by >= 0; by--) if (get(bx, by, bz)) return get(bx, by + 1, bz) ? null : by + 1;
+  return null;
+}
+function trySpawnMob() {
+  const x = 4 + Math.random() * (W - 8), z = 4 + Math.random() * (D - 8);
+  let y = H - 1; while (y > 0 && !get(Math.floor(x), y, Math.floor(z))) y--;
+  if (get(Math.floor(x), y, Math.floor(z)) !== 1) return; // only on grass
+  addMob(String(++mobSeq), Object.keys(MOB)[Math.floor(Math.random() * 3)], x, y + 1, z);
+}
+
+function updateMobs(dt) { // host only
+  for (const m of Object.values(mobs)) {
+    m.hurt = Math.max(0, m.hurt - dt); m.panic -= dt; m.timer -= dt;
+    if (m.timer <= 0) { m.timer = 2 + Math.random() * 4; m.walking = Math.random() < .6; if (m.panic <= 0) m.yaw = Math.random() * 6.28; }
+    const speed = m.panic > 0 ? 4 : m.walking ? 1.2 : 0;
+    const nx = m.pos.x - Math.sin(m.yaw) * speed * dt, nz = m.pos.z - Math.cos(m.yaw) * speed * dt;
+    const gy = groundAt(nx, m.pos.y, nz);
+    if (gy === null || gy - m.pos.y > 1.01 || m.pos.y - gy > 3 || nx < 1 || nz < 1 || nx > W - 1 || nz > D - 1) {
+      m.yaw += Math.PI * (.5 + Math.random()); // wall, cliff or world edge: turn around
+      const here = groundAt(m.pos.x, m.pos.y, m.pos.z); if (here !== null) m.pos.y = here; // block under it was removed
+    } else m.pos.set(nx, gy, nz);
+  }
+}
+
+function hitMob(id, by, x, z) { // host only; `by` is the attacker's peer id, null for the host itself
+  const m = mobs[id];
+  if (!m || m.hurt > .3) return;
+  m.hp--; m.hurt = .4; m.panic = 3;
+  m.yaw = Math.atan2(-(m.pos.x - x), -(m.pos.z - z)); // run away from the attacker
+  if (m.hp > 0) return;
+  removeMob(id);
+  if (by) send({t: 'food', to: by, n: MOB[m.type].meat}); else gainFood(MOB[m.type].meat);
+}
+
+const ray = new THREE.Raycaster(); ray.far = 4;
+function aimedMob() {
+  ray.setFromCamera(new THREE.Vector2(), camera);
+  const hit = ray.intersectObjects(Object.values(mobs).map(m => m.mesh), true)[0];
+  return hit ? hit.object.parent.userData.mobId : null;
+}
+function attack() {
+  swing = 1;
+  const id = aimedMob(); if (!id) return;
+  if (isHost) hitMob(id, null, me.pos.x, me.pos.z);
+  else send({t: 'hit', id, by: peer.id, x: me.pos.x, z: me.pos.z});
+}
+
+// ---------- hunger ----------
+function gainFood(n) { me.food += n; toast(`+${n} meat 🥩  (right click or E to eat)`); }
+function eat() {
+  if (!me.food) return toast('No meat. Hunt an animal with the sword!');
+  if (me.hunger >= 10) return toast("You're full.");
+  me.food--; me.hunger = Math.min(10, me.hunger + 3); toast('Yum! 🍗');
+}
+function updateHunger(dt) {
+  if ((me.hungerT += dt) > 30) { me.hungerT = 0; me.hunger = Math.max(0, me.hunger - 1); if (me.hunger === 2) toast("You're hungry! Hunt an animal."); }
+  if ((me.healT += dt) > 4) {
+    me.healT = 0;
+    if (me.hunger === 0) me.health--;
+    else if (me.hunger >= 8 && me.health < 10) me.health++;
+  }
+  if (me.health <= 0) { spawn(); me.health = 10; me.hunger = 6; toast('You starved! Hunt animals with the sword (key 9) to eat.'); }
+}
+let toastTimer;
+function toast(s) { $('toast').textContent = s; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').textContent = '', 3000); }
 
 // ---------- player ----------
-const me = {pos: new THREE.Vector3(), vy: 0, ground: false, yaw: 0, pitch: 0, block: 1, name: ''};
+const me = {pos: new THREE.Vector3(), vy: 0, ground: false, yaw: 0, pitch: 0, block: 1, name: '',
+            health: 10, hunger: 10, food: 0, hungerT: 0, healT: 0};
 const R = 0.3, TALL = 1.8, EYE = 1.6;
 function spawn() {
   const x = W / 2 + Math.floor(Math.random() * 6), z = D / 2 + Math.floor(Math.random() * 6);
@@ -177,10 +297,11 @@ function move(axis, amt) {
 const keys = {};
 addEventListener('keydown', e => {
   keys[e.code] = true;
-  if (e.key >= '1' && e.key <= '8') selectBlock(+e.key);
+  if (e.key >= '1' && e.key <= '9') selectBlock(+e.key);
+  if (e.code === 'KeyE' && locked()) eat();
 });
 addEventListener('keyup', e => keys[e.code] = false);
-addEventListener('wheel', e => selectBlock((me.block + (e.deltaY > 0 ? 0 : 6)) % 8 + 1));
+addEventListener('wheel', e => selectBlock((me.block + (e.deltaY > 0 ? 0 : 7)) % 9 + 1));
 
 const locked = () => document.pointerLockElement === renderer.domElement;
 document.addEventListener('mousemove', e => {
@@ -194,6 +315,7 @@ document.addEventListener('pointerlockchange', () => $('pause').classList.toggle
 addEventListener('contextmenu', e => e.preventDefault());
 addEventListener('mousedown', e => {
   if (!locked()) return;
+  if (me.block === SWORD) { if (e.button === 0) attack(); if (e.button === 2) eat(); return; }
   const hit = raycast();
   if (!hit) return;
   if (e.button === 0) setBlock(hit.x, hit.y, hit.z, 0);
@@ -206,7 +328,9 @@ addEventListener('mousedown', e => {
 function selectBlock(b) {
   me.block = b;
   $('bar').innerHTML = BLOCKS.slice(1).map((B, i) =>
-    `<div class="${i + 1 === b ? 'sel' : ''}" style="background:#${B.c.toString(16).padStart(6, '0')}">${i + 1}</div>`).join('');
+    `<div class="${i + 1 === b ? 'sel' : ''}" style="background:#${B.c.toString(16).padStart(6, '0')}">${i + 1}</div>`).join('')
+    + `<div class="sword ${b === SWORD ? 'sel' : ''}">🗡️</div>`;
+  sword.visible = b === SWORD;
 }
 
 function raycast(max = 6) { // voxel DDA from the eye
@@ -236,7 +360,22 @@ function send(msg) { for (const c of conns) if (c.open) c.send(msg); }
 
 function onMessage(msg, from) {
   if (isHost) for (const c of conns) if (c !== from && c.open) c.send(msg); // host relays to everyone else
-  if (msg.t === 'init') { seed = msg.seed; generate(seed); applyEdits(msg.edits); buildAll(); status(''); start(); }
+  if (msg.t === 'init') {
+    seed = msg.seed; generate(seed); applyEdits(msg.edits); buildAll(); status('');
+    const s = loadSave(); if (s?.seed === seed && s.me) Object.assign(me, s.me); // my own hunger/meat from last time in this world
+    start();
+  }
+  if (msg.t === 'hit' && isHost) hitMob(msg.id, msg.by, msg.x, msg.z);
+  if (msg.t === 'food' && msg.to === peer.id) gainFood(msg.n);
+  if (msg.t === 'mobs' && !isHost) {
+    const seen = new Set();
+    for (const [id, type, x, y, z, yaw, hurt] of msg.l) {
+      seen.add(id);
+      if (!mobs[id]) addMob(id, type, x, y, z);
+      mobs[id].pos.set(x, y, z); mobs[id].yaw = yaw; mobs[id].hurt = hurt;
+    }
+    for (const id in mobs) if (!seen.has(id)) removeMob(id);
+  }
   if (msg.t === 'set') setBlock(msg.x, msg.y, msg.z, msg.b, true);
   if (msg.t === 'pos') {
     let o = others[msg.id];
@@ -281,7 +420,8 @@ function applyEdits(list) { for (const [i, b] of list) world[i] = b, edits.set(i
 function loadSave() { try { return JSON.parse(localStorage.getItem(SAVE_KEY)); } catch { return null; } }
 function save() {
   if (!running) return;
-  try { localStorage.setItem(SAVE_KEY, JSON.stringify({seed, edits: [...edits], pos: me.pos.toArray()})); }
+  try { localStorage.setItem(SAVE_KEY, JSON.stringify({seed, edits: [...edits], pos: me.pos.toArray(),
+    me: {health: me.health, hunger: me.hunger, food: me.food}})); }
   catch { status('Could not save the world (browser storage is full or blocked).'); }
 }
 setInterval(save, 5000);
@@ -298,8 +438,10 @@ function host(saved) {
   me.name = myName(); isHost = true;
   seed = saved ? saved.seed : Math.floor(Math.random() * 1e9); generate(seed);
   if (saved) applyEdits(saved.edits);
+  if (saved?.me) Object.assign(me, saved.me);
   buildAll(); start();
   if (saved?.pos) me.pos.fromArray(saved.pos);
+  for (let i = 0; i < 60 && Object.keys(mobs).length < MAX_MOBS; i++) trySpawnMob();
   const code = Math.random().toString(36).slice(2, 7);
   peer = new Peer(PREFIX + code);
   peer.on('open', () => {
@@ -332,6 +474,8 @@ if (room) $('code').value = room;
 try { $('name').value = localStorage.getItem('name') || ''; } catch {}
 $('name').onchange = () => { try { localStorage.setItem('name', $('name').value); } catch {} };
 
+window.blockland = {me, mobs}; // for poking around in the browser console
+
 // ---------- loop ----------
 const hud = {room: ''};
 let running = false, last = 0, lastSend = 0;
@@ -361,17 +505,34 @@ function loop(now) {
   camera.position.set(me.pos.x, me.pos.y + EYE, me.pos.z);
   camera.rotation.set(me.pitch, me.yaw, 0);
 
-  const hit = locked() && raycast();
+  const hit = locked() && me.block !== SWORD && raycast();
   highlight.visible = !!hit;
   if (hit) highlight.position.set(hit.x + .5, hit.y + .5, hit.z + .5);
+
+  swing = Math.max(0, swing - dt * 5);
+  sword.rotation.set(-.3 - Math.sin(swing * Math.PI) * 1.2, 0, -.2);
+
+  if (isHost) {
+    updateMobs(dt);
+    if (Object.keys(mobs).length < MAX_MOBS && Math.random() < dt / 5) trySpawnMob();
+  }
+  for (const m of Object.values(mobs)) {
+    m.mesh.position.lerp(m.pos, Math.min(1, dt * 10));
+    m.mesh.rotation.y = m.yaw;
+    for (const part of m.mesh.children) part.material.color.setHex(m.hurt > 0 ? 0xff5050 : part.userData.c);
+  }
+  if (running) updateHunger(dt);
 
   for (const o of Object.values(others)) o.mesh.position.lerp(o.target, Math.min(1, dt * 12));
   if (now - lastSend > 80 && peer) {
     lastSend = now;
     send({t: 'pos', id: peer.id, name: me.name, x: me.pos.x, y: me.pos.y, z: me.pos.z, yaw: me.yaw});
+    if (isHost) send({t: 'mobs', l: Object.entries(mobs).map(([id, m]) =>
+      [id, m.type, +m.pos.x.toFixed(2), m.pos.y, +m.pos.z.toFixed(2), +m.yaw.toFixed(2), m.hurt])});
   }
   const n = Object.keys(others).length;
-  $('hud').textContent = `${me.name}${hud.room ? ' · room ' + hud.room : ''} · ${n} friend${n === 1 ? '' : 's'} online · ${BLOCKS[me.block].n}`;
+  $('hud').textContent = `${me.name}${hud.room ? ' · room ' + hud.room : ''} · ${n} friend${n === 1 ? '' : 's'} online · ${me.block === SWORD ? 'sword' : BLOCKS[me.block].n}`;
+  $('stats').innerHTML = `<span class="heart">${'♥'.repeat(me.health)}${'♡'.repeat(10 - me.health)}</span> &nbsp; 🍗 ${me.hunger}/10 &nbsp; 🥩 ${me.food}`;
 
   renderer.render(scene, camera);
   requestAnimationFrame(loop);
